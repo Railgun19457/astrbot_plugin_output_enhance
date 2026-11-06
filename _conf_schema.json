@@ -155,7 +155,7 @@
       "auto_quote_interval": {
         "type": "int",
         "description": "自动引用间隔",
-        "hint": "回复时若距原消息已间隔这么多条消息，则自动引用原消息。设为 0 关闭自动引用，仅依靠模型输出的标记。",
+        "hint": "回复时若距原消息已间隔这么多条消息，则自动引用原消息。设为 0 关闭自动引用，仅依靠模型输出的标记。需要在 AstrBot 里开启群消息历史（provider_ltm_settings.group_message_history_enable），否则无法计算间隔。",
         "default": 2
       }
     }
@@ -203,7 +203,7 @@
       "default_nickname": {
         "type": "string",
         "description": "默认转发昵称",
-        "hint": "合并转发节点的默认显示昵称，工具调用未指定昵称时使用。",
+        "hint": "合并转发节点的默认显示昵称，工具调用未指定昵称时使用。折叠预览和展开后的节点使用同一个昵称；留空则显示机器人自己的昵称或群名片。",
         "default": "AstrBot"
       }
     }

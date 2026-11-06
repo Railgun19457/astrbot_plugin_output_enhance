@@ -30,7 +30,7 @@ from pydantic import Field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from ..core.config import supports
-from ..core.pipeline import image_component
+from ..core.pipeline import forward_node, image_component
 from ..core.renderer import render_text
 
 
@@ -135,10 +135,9 @@ class SendForwardTool(FunctionTool[None]):
                 str(item.get("nickname") or "").strip()
                 or plugin.config.default_nickname
             )
-            # QQ resolves a real member uin to that member's group card and
-            # discards the custom nickname inside the opened forward. "0" is
-            # not a member, so the nickname supplied here is kept.
-            built.append(Node(name=nickname, uin="0", content=content))
+            # A custom nickname needs a non-member sender, otherwise QQ
+            # replaces it with the bot's group card in the opened forward.
+            built.append(forward_node(nickname, content, event.get_self_id()))
         if not built:
             return "发送失败：节点内容为空。"
 

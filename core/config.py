@@ -309,7 +309,11 @@ def load_config(raw: dict[str, Any] | None) -> PluginConfig:
         forward_enable=_as_bool(forward.get("enable"), True),
         forward_text_threshold=_as_int(forward.get("text_threshold"), 300, 1),
         forward_sentences_threshold=_as_int(forward.get("sentences_threshold"), 10, 1),
-        default_nickname=str(forward.get("default_nickname") or "AstrBot"),
+        default_nickname=(
+            str(forward["default_nickname"])
+            if forward.get("default_nickname") is not None
+            else "AstrBot"
+        ),
         t2i_enable=_as_bool(text_to_image.get("enable"), False),
         t2i_text_threshold=_as_int(text_to_image.get("text_threshold"), 1000, 1),
         t2i_renderer=(

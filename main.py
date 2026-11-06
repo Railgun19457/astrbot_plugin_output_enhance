@@ -27,6 +27,7 @@ from .core.renderer import render_text, resolve_font
 from .core.send_tool import (
     bind_outbound_processor,
     bind_text_sender,
+    current_self_id,
     current_session,
     mark_request,
     release_stale_patch,
@@ -140,7 +141,12 @@ class OutputEnhancePlugin(Star):
 
         original = list(result.chain)
         try:
-            groups, force_image = await prepare_chain(event, original, self.config)
+            groups, force_image = await prepare_chain(
+                event,
+                original,
+                self.config,
+                history_manager=self.context.message_history_manager,
+            )
         except Exception:  # noqa: BLE001
             logger.exception("[OutputEnhance] Failed to prepare the reply.")
             return
@@ -171,7 +177,11 @@ class OutputEnhancePlugin(Star):
                     return
             if should_forward(chain, self.config, event.get_platform_name()):
                 segments = groups if len(groups) > 1 else [chain]
-                result.chain = to_nodes(segments, self.config.default_nickname)
+                result.chain = to_nodes(
+                    segments,
+                    self.config.default_nickname,
+                    event.get_self_id(),
+                )
                 return
         except Exception:  # noqa: BLE001
             logger.exception(
@@ -294,7 +304,13 @@ class OutputEnhancePlugin(Star):
         if should_forward(chain, self.config, platform):
             segments = groups if len(groups) > 1 else [chain]
             return [
-                message_chain.derive(to_nodes(segments, self.config.default_nickname))
+                message_chain.derive(
+                    to_nodes(
+                        segments,
+                        self.config.default_nickname,
+                        current_self_id(),
+                    )
+                )
             ]
         if len(groups) == 1 and _same_components(groups[0], original):
             return None
@@ -337,6 +353,7 @@ class OutputEnhancePlugin(Star):
                 event,
                 [Plain(text)],
                 replace(self.config, seg_plugin_messages=True),
+                history_manager=self.context.message_history_manager,
             )
         except Exception:  # noqa: BLE001
             logger.exception("[OutputEnhance] Failed to prepare extracted tool text.")

@@ -75,6 +75,12 @@ _OUTBOUND_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "output_enhance_outbound_enabled",
     default=True,
 )
+# Bot account id of the agent turn inside the send tool, used to label
+# forwarded nodes with the bot's own identity.
+_CURRENT_SELF_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "output_enhance_current_self_id",
+    default=None,
+)
 
 
 def bind_text_sender(sender: Any) -> None:
@@ -248,14 +254,17 @@ def _wrap_tool_call(method: Any):
     async def call(tool: Any, context: Any, **kwargs: Any):
         event = getattr(getattr(context, "context", None), "event", None)
         origin = getattr(event, "unified_msg_origin", None)
+        self_id = getattr(event, "get_self_id", lambda: None)()
         get_extra = getattr(event, "get_extra", None)
         action = get_extra("action_type") if callable(get_extra) else None
         session_token = _CURRENT_SESSION.set(str(origin) if origin else None)
+        self_token = _CURRENT_SELF_ID.set(str(self_id) if self_id else None)
         enabled_token = _OUTBOUND_ENABLED.set(action != "live")
         try:
             return await method(tool, context, **kwargs)
         finally:
             _OUTBOUND_ENABLED.reset(enabled_token)
+            _CURRENT_SELF_ID.reset(self_token)
             _CURRENT_SESSION.reset(session_token)
 
     return call
@@ -325,6 +334,15 @@ def current_session(session: str | None):
         yield
     finally:
         _CURRENT_SESSION.reset(token)
+
+
+def current_self_id() -> str | None:
+    """Return the bot account id of the agent turn inside the send tool.
+
+    Returns:
+        The platform account id, or None outside a tool send.
+    """
+    return _CURRENT_SELF_ID.get()
 
 
 def mark_request(event: Any, req: Any) -> None:

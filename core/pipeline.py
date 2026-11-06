@@ -28,6 +28,9 @@ from .text_ops import cleanup_text, split_sentences, trim_segment
 _TEXT_TYPES = (Plain, At, AtAll, Reply)
 # Components a forward node can carry without dropping them.
 _FORWARD_CONTENT = (Plain, At, AtAll, Image, Record, Video, File, Face)
+# Placeholder node sender used with a custom nickname. QQ keeps the supplied
+# nickname for unknown senders, so the folded preview matches the opened nodes.
+_CUSTOM_NICKNAME_UIN = "10000"
 
 
 def _plain_text(components: list[BaseMessageComponent | SegmentBreak]) -> str:
@@ -86,7 +89,10 @@ def _build_reply(event: AstrMessageEvent) -> Reply | None:
     )
 
 
-async def _message_gap(event: AstrMessageEvent) -> int | None:
+async def _message_gap(
+    event: AstrMessageEvent,
+    history_manager: object | None,
+) -> int | None:
     """Count other people's messages stored after the triggering message.
 
     The current row is AstrBot's persisted history id, not the platform
@@ -94,18 +100,21 @@ async def _message_gap(event: AstrMessageEvent) -> int | None:
 
     Args:
         event: Event being replied to.
+        history_manager: AstrBot's platform message history manager.
 
     Returns:
         The number of newer messages from other senders. None when persisted
         history or the current row is unavailable.
     """
     current_id = event.get_extra("_current_platform_message_history_id")
-    context = getattr(event, "context", None)
-    manager = getattr(context, "message_history_manager", None)
+    manager = history_manager
     if not isinstance(current_id, int) or current_id <= 0 or manager is None:
+        logger.debug(
+            "[OutputEnhance] Auto quote needs persisted group history; skipping."
+        )
         return None
     try:
-        history = await manager.get(
+        history = await manager.get(  # type: ignore[attr-defined]
             platform_id=event.get_platform_id(),
             user_id=event.unified_msg_origin,
             page_size=50,
@@ -186,6 +195,9 @@ async def _prepare(
 
     if explicit_segments:
         groups = _group_segments(converted, config)
+        # Explicit breaks only split the text between markers; configured
+        # split characters still apply inside each group.
+        groups = _split_explicit_groups(groups, config)
         # The word threshold only suppresses automatic splitting. An explicit
         # marker stays split until there are too many messages to send, and
         # then only a forward can preserve one node per marker.
@@ -224,6 +236,8 @@ async def prepare_chain(
     event: AstrMessageEvent,
     chain: list[BaseMessageComponent],
     config: PluginConfig,
+    *,
+    history_manager: object | None = None,
 ) -> tuple[list[list[BaseMessageComponent]], bool]:
     """Parse markers and apply passive rules to a reply being decorated.
 
@@ -231,6 +245,8 @@ async def prepare_chain(
         event: Event being replied to.
         chain: Chain prepared by the framework before decoration.
         config: Normalized plugin config.
+        history_manager: AstrBot's platform message history manager, used to
+            decide whether the reply is late enough to quote the trigger.
 
     Returns:
         Message groups to send in order, and whether image rendering should
@@ -247,7 +263,7 @@ async def prepare_chain(
         chain,
         config,
         reply=_build_reply(event) if supports(platform, "reply") else None,
-        gap=await _message_gap(event),
+        gap=await _message_gap(event, history_manager),
         platform_at=supports(platform, "at"),
         platform_reply=supports(platform, "reply"),
     )
@@ -399,6 +415,32 @@ def _candidate_segments(
     return [prefix + [Plain(sentence)] for sentence in sentences]
 
 
+def _split_explicit_groups(
+    groups: list[list[BaseMessageComponent]],
+    config: PluginConfig,
+) -> list[list[BaseMessageComponent]]:
+    """Apply configured split characters inside each explicit segment group.
+
+    Args:
+        groups: Groups produced by explicit ``{{SEG}}`` breaks.
+        config: Segment switches and split rules.
+
+    Returns:
+        Groups with text-only groups further split by configured characters.
+        Groups that contain media or exceed the word threshold stay whole.
+    """
+    if not config.seg_enable:
+        return groups
+    split: list[list[BaseMessageComponent]] = []
+    for group in groups:
+        candidates = _candidate_segments(group, config) if _only_text(group) else None
+        if candidates:
+            split.extend(candidates)
+        elif group:
+            split.append(group)
+    return split or groups
+
+
 def _within_segment_limits(text: str, count: int, config: PluginConfig) -> bool:
     """Return whether this many splits may be sent as separate messages."""
     return (
@@ -521,21 +563,47 @@ def should_render_image(
     return len(_plain_text(chain)) >= config.t2i_text_threshold
 
 
+def forward_node(
+    name: str,
+    content: list[BaseMessageComponent],
+    self_id: str | None = None,
+) -> Node:
+    """Build one forward node with a consistent sender identity.
+
+    Args:
+        name: Configured display name, or empty to use the bot account.
+        content: Components displayed in this node.
+        self_id: Bot account id, used when no custom name is configured.
+
+    Returns:
+        A node whose folded preview and opened view show the same nickname.
+    """
+    custom = name.strip()
+    return Node(
+        name=custom,
+        uin=_CUSTOM_NICKNAME_UIN if custom else (self_id or "0"),
+        content=content,
+    )
+
+
 def to_nodes(
     groups: list[list[BaseMessageComponent]],
     nickname: str,
+    self_id: str | None = None,
 ) -> list[Nodes]:
     """Wrap each segment into its own forward node.
 
     Args:
         groups: Segment groups. One group becomes one message inside the
             forward. A reply that was never split is a single group.
-        nickname: Display name used for every node.
+        nickname: Display name used for every node. Empty means the client
+            should show the bot account's own nickname.
+        self_id: Bot account id, used as the node sender when no custom
+            nickname is configured.
 
     Returns:
         A single ``Nodes`` component. Text, images, files, audio, video,
-        emoji, and mentions are kept in order. The sender id is ``0`` so QQ
-        keeps the custom nickname instead of the bot's group card.
+        emoji, and mentions are kept in order.
     """
     nodes: list[Node] = []
     for group in groups:
@@ -547,9 +615,9 @@ def to_nodes(
             elif isinstance(comp, _FORWARD_CONTENT):
                 content.append(comp)
         if content:
-            nodes.append(Node(name=nickname, uin="0", content=content))
+            nodes.append(forward_node(nickname, content, self_id))
     if not nodes:
-        nodes.append(Node(name=nickname, uin="0", content=[Plain("")]))
+        nodes.append(forward_node(nickname, [Plain("")], self_id))
     return [Nodes(nodes)]
 
 
