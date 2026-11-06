@@ -123,32 +123,31 @@ async def _message_gap(event: AstrMessageEvent) -> int | None:
     )
 
 
-async def prepare_chain(
-    event: AstrMessageEvent,
+async def _prepare(
+    platform: str,
     chain: list[BaseMessageComponent],
     config: PluginConfig,
+    *,
+    reply: Reply | None,
+    gap: int | None,
+    platform_at: bool,
+    platform_reply: bool,
 ) -> tuple[list[list[BaseMessageComponent]], bool]:
     """Parse markers and apply passive text rules.
 
     Args:
-        event: Event being replied to.
+        platform: Platform type name (e.g. ``aiocqhttp``).
         chain: Chain prepared by the framework before decoration.
         config: Normalized plugin config.
+        reply: Reply component built from the triggering message, or None.
+        gap: Messages sent since the last bot reply, or None.
+        platform_at: Whether the platform can send At components.
+        platform_reply: Whether the platform can send Reply components.
 
     Returns:
         Message groups to send in order, and whether image rendering should
         replace the whole text reply. Failures are handled by the caller.
     """
-    # Disable segmentation before parsing so {{SEG}} is removed instead of
-    # becoming a split when this reply is not eligible.
-    if not _segment_this_result(event, config):
-        config = replace(config, seg_enable=False)
-
-    platform = event.get_platform_name()
-    platform_at = supports(platform, "at")
-    platform_reply = supports(platform, "reply")
-    reply = _build_reply(event) if platform_reply else None
-
     converted: list[BaseMessageComponent | SegmentBreak] = []
     force_image = False
     explicit_segments = False
@@ -174,7 +173,6 @@ async def prepare_chain(
 
     plain = _plain_text(converted)
     has_reply = any(isinstance(comp, Reply) for comp in converted)
-    gap = await _message_gap(event)
     if (
         config.quote_enable
         and platform_reply
@@ -220,6 +218,70 @@ async def prepare_chain(
         return candidates, force_image
 
     return [_without_breaks(converted)], force_image
+
+
+async def prepare_chain(
+    event: AstrMessageEvent,
+    chain: list[BaseMessageComponent],
+    config: PluginConfig,
+) -> tuple[list[list[BaseMessageComponent]], bool]:
+    """Parse markers and apply passive rules to a reply being decorated.
+
+    Args:
+        event: Event being replied to.
+        chain: Chain prepared by the framework before decoration.
+        config: Normalized plugin config.
+
+    Returns:
+        Message groups to send in order, and whether image rendering should
+        replace the whole text reply. Failures are handled by the caller.
+    """
+    # Disable segmentation before parsing so {{SEG}} is removed instead of
+    # becoming a split when this reply is not eligible.
+    if not _segment_this_result(event, config):
+        config = replace(config, seg_enable=False)
+
+    platform = event.get_platform_name()
+    return await _prepare(
+        platform,
+        chain,
+        config,
+        reply=_build_reply(event) if supports(platform, "reply") else None,
+        gap=await _message_gap(event),
+        platform_at=supports(platform, "at"),
+        platform_reply=supports(platform, "reply"),
+    )
+
+
+async def prepare_chain_for_send(
+    platform: str,
+    chain: list[BaseMessageComponent],
+    config: PluginConfig,
+) -> tuple[list[list[BaseMessageComponent]], bool]:
+    """Parse markers and apply passive rules to an outbound send.
+
+    Tool, cron, and proactive sends have no in-flight user message to reply
+    to, so quote is always disabled; segmentation is forced on because these
+    messages are not model results.
+
+    Args:
+        platform: Platform type name (e.g. ``aiocqhttp``).
+        chain: Components being sent to the user.
+        config: Normalized plugin config.
+
+    Returns:
+        Message groups to send in order, and whether image rendering should
+        replace the whole text reply.
+    """
+    return await _prepare(
+        platform,
+        chain,
+        replace(config, quote_enable=False, seg_plugin_messages=True),
+        reply=None,
+        gap=None,
+        platform_at=supports(platform, "at"),
+        platform_reply=supports(platform, "reply"),
+    )
 
 
 def _restore_cleaned_text(

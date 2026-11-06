@@ -1,13 +1,16 @@
-"""Turn plain current-session tool sends back into normal replies."""
+"""Route tool and proactive sends through the plugin's formatting rules."""
 
 from __future__ import annotations
 
 import collections.abc
+import contextvars
 import functools
 import inspect
+from contextlib import contextmanager
 from typing import Any
 
 from astrbot.api import logger
+from astrbot.api.message_components import Plain
 
 SEND_MESSAGE_TOOL_NAME = "send_message_to_user"
 PROACTIVE_PROMPT_MARKER = "You are now responding to a scheduled task."
@@ -40,11 +43,38 @@ _PATCHES = (
         "ThirdPartyAgentSubStage",
         "process",
     ),
+    (
+        "astrbot.core.tools.message_tools",
+        "SendMessageToUserTool",
+        "call",
+    ),
+    (
+        "astrbot.core.star.context",
+        "Context",
+        "send_message",
+    ),
 )
 
 _installed = False
 _originals: dict[tuple[type, str], Any] = {}
 _text_sender: Any = None
+_outbound_processor: Any = None
+# Session of the agent turn that is currently inside the send tool, so a
+# cross-session tool send can be recognised and left untouched.
+_CURRENT_SESSION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "output_enhance_current_session",
+    default=None,
+)
+# Guards the send_message patch from reprocessing the groups it sends itself.
+_SEND_IN_PROGRESS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "output_enhance_send_in_progress",
+    default=False,
+)
+# Live mode expects raw conversational output, so its tool sends stay untouched.
+_OUTBOUND_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "output_enhance_outbound_enabled",
+    default=True,
+)
 
 
 def bind_text_sender(sender: Any) -> None:
@@ -57,42 +87,55 @@ def bind_text_sender(sender: Any) -> None:
     _text_sender = sender
 
 
+def bind_outbound_processor(processor: Any) -> None:
+    """Register the plugin method that formats an outbound message chain.
+
+    Args:
+        processor: Async callable taking ``(session, message_chain)`` and
+            returning message chains to send, or None to keep the original.
+    """
+    global _outbound_processor
+    _outbound_processor = processor
+
+
 def install() -> bool:
-    """Patch the runners and agent stages used by plain tool sends.
+    """Patch the runners, the send tool, and the outbound sender.
+
+    Each patch is installed independently so one AstrBot change cannot disable
+    the others. Already patched or unexpected methods are skipped.
 
     Returns:
-        True when every entry point is patched. A missing or unexpected
-        AstrBot method leaves previously installed patches untouched.
+        True when every entry point is patched, False when at least one was
+        skipped. Installed patches are still active and must be uninstalled.
     """
     global _installed
     if _installed:
         return True
 
-    loaded: list[tuple[type, str, Any]] = []
+    all_ok = True
     for module_name, class_name, method_name in _PATCHES:
         owner = _load_owner(module_name, class_name)
         if owner is None:
-            return False
+            all_ok = False
+            continue
         method = getattr(owner, method_name, None)
         if getattr(method, _PATCH_MARKER, False):
             logger.warning(
-                "[OutputEnhance] %s.%s is already patched; "
-                "plain tool sends will not be converted.",
+                "[OutputEnhance] %s.%s is already patched; skipping it.",
                 class_name,
                 method_name,
             )
-            return False
+            all_ok = False
+            continue
         if not _is_coroutine(method):
             logger.warning(
-                "[OutputEnhance] %s.%s changed; "
-                "plain tool sends will not be converted.",
+                "[OutputEnhance] %s.%s changed; skipping it.",
                 class_name,
                 method_name,
             )
-            return False
-        loaded.append((owner, method_name, method))
+            all_ok = False
+            continue
 
-    for owner, method_name, method in loaded:
         _originals[(owner, method_name)] = method
         if method_name == "_iter_llm_responses_with_fallback":
             wrapped = _wrap_responses(method)
@@ -100,6 +143,10 @@ def install() -> bool:
             wrapped = _wrap_requery(method)
         elif method_name == "_handle_function_tools":
             wrapped = _wrap_tool_loop(method)
+        elif method_name == "call":
+            wrapped = _wrap_tool_call(method)
+        elif method_name == "send_message":
+            wrapped = _wrap_send_message(method)
         else:
             wrapped = _wrap_stage(method)
         # Keep the captured method reachable after this module is replaced
@@ -111,8 +158,8 @@ def install() -> bool:
         setattr(owner, method_name, wrapped)
 
     _installed = True
-    logger.info("[OutputEnhance] Plain send_message_to_user calls will be converted.")
-    return True
+    logger.info("[OutputEnhance] Tool sends and outbound messages will be formatted.")
+    return all_ok
 
 
 def uninstall() -> None:
@@ -195,6 +242,89 @@ def _wrap_stage(method: Any):
             yield item
 
     return process_stage
+
+
+def _wrap_tool_call(method: Any):
+    async def call(tool: Any, context: Any, **kwargs: Any):
+        event = getattr(getattr(context, "context", None), "event", None)
+        origin = getattr(event, "unified_msg_origin", None)
+        get_extra = getattr(event, "get_extra", None)
+        action = get_extra("action_type") if callable(get_extra) else None
+        session_token = _CURRENT_SESSION.set(str(origin) if origin else None)
+        enabled_token = _OUTBOUND_ENABLED.set(action != "live")
+        try:
+            return await method(tool, context, **kwargs)
+        finally:
+            _OUTBOUND_ENABLED.reset(enabled_token)
+            _CURRENT_SESSION.reset(session_token)
+
+    return call
+
+
+def _wrap_send_message(method: Any):
+    async def send_message(owner: Any, session: Any, message_chain: Any):
+        # Groups sent by this wrapper re-enter here; leave them untouched.
+        if _SEND_IN_PROGRESS.get() or not _OUTBOUND_ENABLED.get():
+            return await method(owner, session, message_chain)
+        current = _CURRENT_SESSION.get()
+        if current is not None and str(session) != current:
+            # Tool send to another session: the plugin must not reformat it.
+            return await method(owner, session, message_chain)
+        if _outbound_processor is None or not _has_plain_text(message_chain):
+            return await method(owner, session, message_chain)
+        try:
+            groups = await _outbound_processor(session, message_chain)
+        except Exception:  # noqa: BLE001
+            logger.exception("[OutputEnhance] Failed to prepare an outbound message.")
+            return await method(owner, session, message_chain)
+        if not groups:
+            return await method(owner, session, message_chain)
+        token = _SEND_IN_PROGRESS.set(True)
+        try:
+            sent = False
+            for group in groups:
+                sent = await method(owner, session, group) or sent
+            return sent
+        finally:
+            _SEND_IN_PROGRESS.reset(token)
+
+    return send_message
+
+
+def _has_plain_text(message_chain: Any) -> bool:
+    """Return whether a chain carries any non-empty plain text.
+
+    Args:
+        message_chain: Chain about to be sent to a platform.
+
+    Returns:
+        True when at least one Plain component has visible text.
+    """
+    components = getattr(message_chain, "chain", None)
+    if not isinstance(components, list):
+        return False
+    return any(
+        isinstance(comp, Plain) and str(getattr(comp, "text", "")).strip()
+        for comp in components
+    )
+
+
+@contextmanager
+def current_session(session: str | None):
+    """Mark the session whose sends may be reformatted.
+
+    Args:
+        session: Unified message origin of the current turn, or None.
+
+    Yields:
+        Nothing. Sends to a different session are left untouched inside the
+        block, which keeps cross-session forwards out of the plugin rules.
+    """
+    token = _CURRENT_SESSION.set(session)
+    try:
+        yield
+    finally:
+        _CURRENT_SESSION.reset(token)
 
 
 def mark_request(event: Any, req: Any) -> None:
@@ -817,13 +947,13 @@ def _load_owner(module_name: str, class_name: str) -> type | None:
         owner = getattr(module, class_name)
     except (ImportError, AttributeError):
         logger.warning(
-            "[OutputEnhance] %s is unavailable; plain tool sends will not be converted.",
+            "[OutputEnhance] %s is unavailable; skipping its patch.",
             class_name,
         )
         return None
     if not isinstance(owner, type):
         logger.warning(
-            "[OutputEnhance] %s is unavailable; plain tool sends will not be converted.",
+            "[OutputEnhance] %s is unavailable; skipping its patch.",
             class_name,
         )
         return None

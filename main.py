@@ -18,12 +18,19 @@ from .core.config import PluginConfig, load_config
 from .core.pipeline import (
     image_component,
     prepare_chain,
+    prepare_chain_for_send,
     should_forward,
     should_render_image,
     to_nodes,
 )
 from .core.renderer import render_text, resolve_font
-from .core.send_tool import bind_text_sender, mark_request, release_stale_patch
+from .core.send_tool import (
+    bind_outbound_processor,
+    bind_text_sender,
+    current_session,
+    mark_request,
+    release_stale_patch,
+)
 from .core.send_tool import install as install_send_tool
 from .core.send_tool import uninstall as uninstall_send_tool
 from .core.text_ops import typing_delay
@@ -72,13 +79,13 @@ class OutputEnhancePlugin(Star):
         self.font_path = self.config.font_path
         self._registered_tools: list[str] = []
         self._segment_tasks: set[asyncio.Task] = set()
-        self._send_tool_installed = False
         # A reloaded module cannot see the previous install. Restore those
         # methods before deciding whether this copy should patch them again.
         release_stale_patch()
+        bind_outbound_processor(self._process_outbound_send)
         if self.config.plain_tool_send:
             bind_text_sender(self._send_extracted_text)
-            self._send_tool_installed = install_send_tool()
+        install_send_tool()
         for tool in build_tools(self):
             self.context.add_llm_tools(tool)
             self._registered_tools.append(tool.name)
@@ -99,10 +106,9 @@ class OutputEnhancePlugin(Star):
         """Drop tools and unfinished segment sends owned by this plugin."""
         for task in list(self._segment_tasks):
             task.cancel()
-        if self._send_tool_installed:
-            bind_text_sender(None)
-            uninstall_send_tool()
-            self._send_tool_installed = False
+        bind_text_sender(None)
+        bind_outbound_processor(None)
+        uninstall_send_tool()
         for name in self._registered_tools:
             self.context.unregister_llm_tool(name)
         self._registered_tools.clear()
@@ -227,14 +233,94 @@ class OutputEnhancePlugin(Star):
         notice = self.config.user_notice.strip()
         if notice:
             await event.send(MessageChain([Plain(notice)]))
-        for session in self.config.forward_sessions:
+        # Forwarding always targets other sessions, so keep them out of the
+        # outbound formatting applied to the current conversation.
+        with current_session(event.unified_msg_origin):
+            for session in self.config.forward_sessions:
+                try:
+                    await self.context.send_message(
+                        session, MessageChain([Plain(detail)])
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "[OutputEnhance] Failed to forward the intercepted error to %s.",
+                        session,
+                    )
+
+    async def _process_outbound_send(
+        self, session: object, message_chain: MessageChain
+    ) -> list[MessageChain] | None:
+        """Format a tool or proactive send before it reaches the platform.
+
+        Args:
+            session: Target session passed to ``context.send_message``.
+            message_chain: Chain the caller is about to send.
+
+        Returns:
+            Processed chains to send in order, or None when the message is
+            unchanged and the original call should run untouched.
+        """
+        original = list(message_chain.chain)
+        platform = self._platform_type(session)
+        try:
+            groups, force_image = await prepare_chain_for_send(
+                platform, original, self.config
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("[OutputEnhance] Failed to prepare an outbound message.")
+            return None
+        groups = [group for group in groups if group]
+        if not groups:
+            return None
+        chain = [comp for group in groups for comp in group]
+        if self.config.t2i_enable and should_render_image(
+            chain, self.config, force_image
+        ):
             try:
-                await self.context.send_message(session, MessageChain([Plain(detail)]))
+                rendered = await render_text(
+                    "".join(comp.text for comp in chain if isinstance(comp, Plain)),
+                    self.config,
+                    self.font_path,
+                )
             except Exception:  # noqa: BLE001
                 logger.exception(
-                    "[OutputEnhance] Failed to forward the intercepted error to %s.",
-                    session,
+                    "[OutputEnhance] Failed to render an outbound message."
                 )
+                rendered = []
+            if rendered:
+                return [
+                    message_chain.derive([image_component(path) for path in rendered])
+                ]
+        if should_forward(chain, self.config, platform):
+            segments = groups if len(groups) > 1 else [chain]
+            return [
+                message_chain.derive(to_nodes(segments, self.config.default_nickname))
+            ]
+        if len(groups) == 1 and _same_components(groups[0], original):
+            return None
+        return [message_chain.derive(group) for group in groups]
+
+    def _platform_type(self, session: object) -> str:
+        """Resolve the platform type name used for capability checks.
+
+        Args:
+            session: Target session, either a MessageSession or a string.
+
+        Returns:
+            The platform metadata name (e.g. ``aiocqhttp``), falling back to
+            the platform id from the session string.
+        """
+        platform_id = (
+            getattr(session, "platform_name", None) or str(session).split(":", 1)[0]
+        )
+        try:
+            for instance in self.context.platform_manager.platform_insts:
+                meta = instance.meta()
+                if meta.id == platform_id:
+                    return meta.name
+        except Exception:  # noqa: BLE001
+            logger.debug("[OutputEnhance] Could not resolve the platform type.")
+        return str(platform_id)
 
     async def _send_extracted_text(self, event: AstrMessageEvent, text: str) -> bool:
         """Format one extracted tool-text run and send it.
@@ -325,6 +411,30 @@ class OutputEnhancePlugin(Star):
                 "or duplicate this plugin: %s. Turn them off in WebUI.",
                 ", ".join(conflicts),
             )
+
+
+def _same_components(left: list, right: list) -> bool:
+    """Return whether two chains describe the same message.
+
+    Args:
+        left: Processed component group.
+        right: Original component group.
+
+    Returns:
+        True when types and plain text match and every non-text component is
+        the same object, meaning the outbound call can send the original.
+    """
+    if len(left) != len(right):
+        return False
+    for processed, original in zip(left, right):
+        if type(processed) is not type(original):
+            return False
+        if isinstance(processed, Plain):
+            if processed.text != original.text:
+                return False
+        elif processed is not original:
+            return False
+    return True
 
 
 def _config_value(config: object, path: tuple[str, ...]) -> object:
