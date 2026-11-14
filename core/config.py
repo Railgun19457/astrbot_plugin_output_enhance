@@ -36,10 +36,19 @@ def _as_dict(value: object) -> dict[str, Any]:
 
 
 def _as_str_list(value: object, fallback: list[str]) -> list[str]:
+    """Normalize a configured string list, defaulting only when absent.
+
+    Args:
+        value: Raw config value. A non-list means the key was not provided.
+        fallback: Defaults used only when ``value`` is not a list, so an
+            explicitly emptied list stays empty instead of restoring defaults.
+
+    Returns:
+        Decoded configured entries, or the decoded fallback.
+    """
     if not isinstance(value, list):
         return [_unescape(item) for item in fallback]
-    items = [_unescape(str(item)) for item in value if str(item)]
-    return items or [_unescape(item) for item in fallback]
+    return [_unescape(str(item)) for item in value if str(item)]
 
 
 def _unescape(value: str) -> str:
