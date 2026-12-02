@@ -44,7 +44,7 @@ _PATCHES = (
         "process",
     ),
     (
-        "astrbot.core.tools.message_tools",
+        "astrbot.core.astr_agent_runtime.tools.message_tools",
         "SendMessageToUserTool",
         "call",
     ),
